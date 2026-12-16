@@ -634,6 +634,20 @@ void tm_diag_add(int kind, uint64_t ns) { t_diag_ns[kind & 3] += ns; }
 uint64_t tm_diag_take(int kind) { uint64_t v = t_diag_ns[kind & 3]; t_diag_ns[kind & 3] = 0; return v; }
 
 extern int tm_thread_priority(void);
+/* Lock time slice for elevated-priority threads (see tm_machine_yield): TM_PRIO_SLICE_US,
+ * default 4000 µs, 0 turns it off. t_slice_start: when this thread last got the machine. */
+static __thread uint64_t t_slice_start;
+static uint64_t prio_slice_ns(void) {
+    static int64_t ns = -1;
+    int64_t v = __atomic_load_n(&ns, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *e = getenv("TM_PRIO_SLICE_US");
+        v = e && *e ? (int64_t)atoi(e) * 1000 : 4000000;
+        if (v < 0) v = 0;
+        __atomic_store_n(&ns, v, __ATOMIC_RELAXED);
+    }
+    return (uint64_t)v;
+}
 static void machine_lock_prio(int prio) {
     if (!tm_cpu_bound()) tm_cpu_bind();           /* first guest activity of this host thread */
     if (t_holds) tm_fatal("machine lock re-entered");
@@ -663,6 +677,7 @@ static void machine_lock_prio(int prio) {
         while (!w->granted) pthread_cond_wait(&w->cv, &g_mach_mu);
         if (t0) t_diag_ns[0] += tm_now_ns() - t0;
     }
+    t_slice_start = prio_slice_ns() && tm_thread_priority() > 0 ? tm_now_ns() : 0;
     pthread_mutex_unlock(&g_mach_mu);
     t_holds = 1;
 }
@@ -690,6 +705,11 @@ int tm_machine_yield(void) {
     /* Only hand over when another guest thread is actually queued for the machine lock.
      * Enqueue with prio -1 so we always let already-waiting threads run before us. */
     if (!t_holds || !g_mach_head) return 0;
+    /* An elevated-priority thread (DARE audio) keeps the machine for a short slice first: its
+     * yields (JIT back-edges, Sleep(0), SwitchToThread) would otherwise queue it behind every
+     * worker, each holding ~10 ms, so its 85 ms stream buffer runs dry and replays. After the
+     * slice it yields as before, so a spin-wait on another thread still makes progress. */
+    if (t_slice_start && tm_now_ns() - t_slice_start < prio_slice_ns()) return 0;
     tm_machine_unlock();
     machine_lock_prio(-1);
     return 1;
