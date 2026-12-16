@@ -13,6 +13,7 @@
 #include <utility>
 #include <string>
 #include <array>
+#include <vector>
 #include <map>
 #include <algorithm>
 #include <atomic>
@@ -57,6 +58,82 @@ static bool g_paused = false;
  * (DXVK submission + waiting for a swap-chain image / vsync). */
 static uint64_t ft_now() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static uint64_t ft_prev_end, ft_start, ft_cpu, ft_present, ft_win_start; static uint32_t ft_frames;
+
+/* Stall diagnostics (TM_FRAME_LOG=<ms>, off by default; counters in runtime/src/core.c).
+ * Every 5 s one "stalls:" line: frame-interval p95 and worst (Present to Present, so what the
+ * player sees), the frame limiter's sleep, and per counter the total over all threads with
+ * its worst single event. Lock wait is summed over threads, so it can exceed the wall time.
+ * Every frame longer than <ms> gets a "long frame:" line with what happened during it. */
+namespace diag {
+struct Snap { tm_diag_counter c[TM_DIAG_N]; int64_t xruns; };
+static Snap take(bool reset_max) {
+    Snap s{};
+    for (int k = 0; k < TM_DIAG_N; k++) tm_diag_get(k, &s.c[k], reset_max ? 1 : 0);
+    s.xruns = tm_audio_xruns();
+    return s;
+}
+static std::vector<uint32_t> intervals_us;      /* frame intervals of the window */
+static uint64_t win_start, sleep_win, last_sleep;
+static uint32_t long_frames, long_logged;
+static Snap win_snap, frame_snap;
+static bool started;
+static double ms(uint64_t ns) { return ns / 1e6; }
+
+/* Called on the presenting thread after every Present with the Present-to-Present interval. */
+static void frame(uint64_t end, uint64_t interval_ns) {
+    const int threshold_ms = tm_diag_on();
+    if (threshold_ms <= 0) return;
+    if (!started) {
+        started = true; win_start = end; intervals_us.reserve(1024);
+        win_snap = frame_snap = take(true);
+        TM_INFO("stalls: TM_FRAME_LOG on, summary every 5 s, frames over %d ms logged", threshold_ms);
+        return;
+    }
+    const uint64_t slept = last_sleep; last_sleep = 0;
+    sleep_win += slept;
+    intervals_us.push_back(static_cast<uint32_t>(std::min<uint64_t>(interval_ns / 1000, UINT32_MAX)));
+    Snap now = take(false);
+    if (interval_ns > static_cast<uint64_t>(threshold_ms) * 1000000ull) {
+        long_frames++;
+        if (long_logged < 20) {
+            long_logged++;
+            const tm_diag_counter* a = now.c; const tm_diag_counter* b = frame_snap.c;
+            auto d = [&](int k) { return ms(a[k].ns - b[k].ns); };
+            auto n = [&](int k) { return static_cast<unsigned long long>(a[k].count - b[k].count); };
+            TM_INFO("long frame: %.1f ms (limiter %.1f) | lock wait %.1f ms (%llu), yield %.1f ms | reads sync %llu %.1f ms, async %llu %.1f ms | jit %llu %.1f ms | audio starve %llu",
+                    ms(interval_ns), ms(slept), d(TM_DIAG_LOCK_WAIT), n(TM_DIAG_LOCK_WAIT), d(TM_DIAG_LOCK_YIELD),
+                    n(TM_DIAG_READ_SYNC), d(TM_DIAG_READ_SYNC), n(TM_DIAG_READ_ASYNC), d(TM_DIAG_READ_ASYNC),
+                    n(TM_DIAG_JIT), d(TM_DIAG_JIT), n(TM_DIAG_AUDIO_STARVE));
+        }
+    }
+    frame_snap = now;
+    if (end - win_start < 5000000000ull || intervals_us.empty()) return;
+
+    Snap s = take(true);                          /* also restarts the worst-event maxima */
+    const double secs = (end - win_start) / 1e9;
+    const size_t frames = intervals_us.size();
+    std::vector<uint32_t> sorted(intervals_us);
+    std::sort(sorted.begin(), sorted.end());
+    const double p95 = sorted[std::min(frames - 1, (frames * 95) / 100)] / 1000.0, worst = sorted.back() / 1000.0;
+    const tm_diag_counter* a = s.c; const tm_diag_counter* b = win_snap.c;
+    auto cnt = [&](int k) { return static_cast<unsigned long long>(a[k].count - b[k].count); };
+    auto tot = [&](int k) { return ms(a[k].ns - b[k].ns); };
+    auto mb = [&](int k) { return (a[k].bytes - b[k].bytes) / 1048576.0; };
+    auto mx = [&](int k) { return ms(a[k].max_ns); };
+    char xr[32] = "n/a";
+    if (s.xruns >= 0 && win_snap.xruns >= 0) snprintf(xr, sizeof xr, "%lld", static_cast<long long>(s.xruns - win_snap.xruns));
+    TM_INFO("stalls: %zu frames %.1f fps, interval p95 %.1f ms worst %.1f ms, %u over %d ms, limiter %.1f ms/frame",
+            frames, frames / secs, p95, worst, long_frames, threshold_ms, ms(sleep_win) / frames);
+    TM_INFO("stalls: lock wait %.0f ms/s (%llu, max %.1f), yield %.0f ms/s | reads sync %llu %.1f MB %.0f ms (max %.1f), async %llu %.1f MB %.0f ms (max %.1f)",
+            tot(TM_DIAG_LOCK_WAIT) / secs, cnt(TM_DIAG_LOCK_WAIT), mx(TM_DIAG_LOCK_WAIT), tot(TM_DIAG_LOCK_YIELD) / secs,
+            cnt(TM_DIAG_READ_SYNC), mb(TM_DIAG_READ_SYNC), tot(TM_DIAG_READ_SYNC), mx(TM_DIAG_READ_SYNC),
+            cnt(TM_DIAG_READ_ASYNC), mb(TM_DIAG_READ_ASYNC), tot(TM_DIAG_READ_ASYNC), mx(TM_DIAG_READ_ASYNC));
+    TM_INFO("stalls: jit %llu functions %.0f ms (max %.1f) | audio stream starvation %llu, output xruns %s",
+            cnt(TM_DIAG_JIT), tot(TM_DIAG_JIT), mx(TM_DIAG_JIT), cnt(TM_DIAG_AUDIO_STARVE), xr);
+    intervals_us.clear(); sleep_win = 0; long_frames = long_logged = 0;
+    win_start = end; win_snap = s; frame_snap = s;
+}
+}  // namespace diag
 #ifdef __ANDROID__
 /* Android ADPF (APerformanceHintManager, API 31+, resolved via dlsym so API 29 stays supported):
  * tells the SoC PowerHAL our frame budget (16.67 ms at 60 fps) and actual CPU work time per frame
@@ -112,6 +189,7 @@ static void after_present() {
         if (ft_prev_end) {
             last_cpu_ns = (ft_start > ft_prev_end) ? (ft_start - ft_prev_end) : 0;
             ft_cpu += last_cpu_ns; ft_present += end - ft_start; ft_frames++;
+            diag::frame(end, end - ft_prev_end);
         }
         if (!ft_win_start) ft_win_start = end;
         if (on && end - ft_win_start >= 5000000000ull && ft_frames) {
@@ -139,7 +217,12 @@ static void after_present() {
     auto now = clk::now();
     next += period;
     if (next < now - period) next = now;          /* far behind: do not try to catch up */
-    if (next > now) { TM_BLOCKING_BEGIN(); std::this_thread::sleep_until(next); TM_BLOCKING_END(); }
+    if (next > now) {
+        TM_BLOCKING_BEGIN(); std::this_thread::sleep_until(next);
+        if (tm_diag_on() > 0)                     /* the sleep alone; getting the lock back is lock wait */
+            diag::last_sleep = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - now).count());
+        TM_BLOCKING_END();
+    }
     else tm_machine_yield();
 }
 extern "C" uint32_t tm_gfx_present_count(void) { return g_presents.load(); }

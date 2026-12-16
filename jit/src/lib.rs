@@ -31,7 +31,12 @@ extern "C" {
     fn ac_jit_try_host(va: u32, expected_ret: u32, next_va: *mut u32) -> i32;
     fn ac_jit_is_eh_va(va: u32) -> i32;
     fn ac_jit_fatal_unresolved(va: u32, from: u32) -> !;
+    /// Stall diagnostics in `runtime/src/core.c` (no-op unless `TM_FRAME_LOG` is set).
+    fn tm_diag_add(kind: i32, ns: u64, bytes: u64);
 }
+
+/// `TM_DIAG_JIT` in `runtime/include/tmrt.h`.
+const TM_DIAG_JIT: i32 = 4;
 
 struct JitEngine {
     images: RwLock<Vec<MappedPe32>>,
@@ -83,11 +88,23 @@ impl JitEngine {
             return Some(f);
         }
 
+        // Timed from here (including the wait for another thread's compile) for the stall
+        // diagnostics; reported only when this call compiled the function itself.
+        let t0 = std::time::Instant::now();
         let _guard = self.compile_lock.lock().unwrap();
         if let Some(f) = table.get(target) {
             return Some(f);
         }
+        let f = self.compile_locked(target, eh_body, table);
+        if f.is_some() {
+            let ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            unsafe { tm_diag_add(TM_DIAG_JIT, ns, 0) };
+        }
+        f
+    }
 
+    /// Decode, compile and emit `target`; the caller holds `compile_lock`.
+    fn compile_locked(&self, target: u32, eh_body: bool, table: &CodeTable) -> Option<AcJitFn> {
         let imgs = self.images.read().unwrap();
         let pe = imgs.iter().find(|p| p.contains_code(target))?;
 
@@ -447,4 +464,6 @@ mod host_test_stubs {
     }
     #[no_mangle]
     pub extern "C" fn tm_machine_yield() {}
+    #[no_mangle]
+    pub extern "C" fn tm_diag_add(_kind: i32, _ns: u64, _bytes: u64) {}
 }

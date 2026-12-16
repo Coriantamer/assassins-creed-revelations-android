@@ -75,6 +75,11 @@ typedef struct ds_buffer {
     /* notifications */
     uint32_t n_notify, notify_off[MAX_NOTIFY], notify_ev[MAX_NOTIFY];
     uint32_t last_byte;             /* play cursor (bytes) at the previous mix, for crossings */
+    /* stall diagnostics (TM_FRAME_LOG): a looping buffer the game rewrites while it plays is a
+     * stream; it starves when the play cursor catches up with what the game last wrote */
+    uint32_t stream_unlocks;        /* Unlocks while playing (>= 2: treat as a stream) */
+    double ahead;                   /* bytes written ahead of the play cursor */
+    int starved;                    /* already counted this starvation */
 } ds_buffer;
 
 static struct {
@@ -161,6 +166,10 @@ static void mix(float *out, uint32_t frames) {
             out[2 * f + 1] += (r0 + (r1 - r0) * fr) * gr;
             b->pos += step;
         }
+        if (b->stream_unlocks >= 2 && b->looping && b->playing) {
+            b->ahead -= f * step * b->block;
+            if (b->ahead < 0 && !b->starved) { b->starved = 1; tm_diag_add(TM_DIAG_AUDIO_STARVE, 0, 0); }
+        }
         /* position notifications: offsets crossed during this mix, and stop */
         if (b->n_notify) {
             uint32_t now = b->playing ? (uint32_t)b->pos * b->block : 0, before = b->last_byte;
@@ -210,6 +219,12 @@ void tm_audio_pause(int paused) { g_paused = paused; }
  *   - the supervisor drives the mixer itself (into silence) whenever no callback has come for
  *     100 ms, so cursors and notifications keep going until output is back. */
 static AAudioStream *g_aa;
+/* Output underruns, for the stall diagnostics. Only the supervisor thread touches the stream:
+ * it publishes the open stream's count, and adds it to the total when it closes the stream. */
+static int64_t g_aa_xruns_closed, g_aa_xruns_live;
+int64_t tm_audio_xruns(void) {
+    return __atomic_load_n(&g_aa_xruns_closed, __ATOMIC_RELAXED) + __atomic_load_n(&g_aa_xruns_live, __ATOMIC_RELAXED);
+}
 static volatile int g_aa_restart;
 static volatile uint64_t g_aa_last_cb;
 static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
@@ -258,12 +273,19 @@ static void *supervisor_main(void *arg) {
         uint64_t now = now_ns();
         if (g_aa_restart && now >= next_try) {
             g_aa_restart = 0;
-            if (g_aa) { AAudioStream_requestStop(g_aa); AAudioStream_close(g_aa); g_aa = NULL; }
+            if (g_aa) {
+                int32_t x = AAudioStream_getXRunCount(g_aa);
+                if (x > 0) __atomic_fetch_add(&g_aa_xruns_closed, x, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_aa_xruns_live, 0, __ATOMIC_RELAXED);
+                AAudioStream_requestStop(g_aa); AAudioStream_close(g_aa); g_aa = NULL;
+            }
             if (!open_output()) { g_aa_restart = 1; next_try = now + 500000000ull; }
         }
         if (g_aa && !g_aa_restart) {
             aaudio_stream_state_t st = AAudioStream_getState(g_aa);
             if (st == AAUDIO_STREAM_STATE_DISCONNECTED || st == AAUDIO_STREAM_STATE_CLOSED) g_aa_restart = 1;
+            int32_t x = AAudioStream_getXRunCount(g_aa);
+            if (x >= 0) __atomic_store_n(&g_aa_xruns_live, (int64_t)x, __ATOMIC_RELAXED);
         }
         /* no callback for 100 ms: keep the game's sound clock running ourselves (the callback may
          * have stamped a time after `now` was taken: that is "just now", not a huge age) */
@@ -284,6 +306,7 @@ static int start_output(void) {
     return 1;                                            /* the game always gets a working device */
 }
 #else
+int64_t tm_audio_xruns(void) { return -1; }        /* no output device: nothing can underrun */
 static void *timer_main(void *arg) {
     (void)arg;
     float buf[960];
@@ -509,6 +532,7 @@ static void b_Play(void) {
     pthread_mutex_lock(&g_ds.mu);
     b->looping = (ARG(3) & DSBPLAY_LOOPING) != 0; b->playing = 1;
     b->last_byte = (uint32_t)b->pos * b->block;
+    b->ahead = b->data ? b->data->bytes : 0; b->starved = 0;   /* filled before Play */
     pthread_mutex_unlock(&g_ds.mu);
     RET(DS_OK, 4);
 }
@@ -517,7 +541,8 @@ static void b_SetCurrentPosition(void) {
     if (b->primary || !b->data) RET(DSERR_INVALIDCALL, 2);
     uint32_t p = ARG(1);
     if (p >= b->data->bytes) RET(DSERR_INVALIDPARAM, 2);
-    pthread_mutex_lock(&g_ds.mu); b->pos = (double)(p / b->block); b->last_byte = p - p % b->block; pthread_mutex_unlock(&g_ds.mu);
+    pthread_mutex_lock(&g_ds.mu); b->pos = (double)(p / b->block); b->last_byte = p - p % b->block;
+    b->ahead = b->data->bytes; b->starved = 0; pthread_mutex_unlock(&g_ds.mu);
     RET(DS_OK, 2);
 }
 static void b_SetFormat(void) {
@@ -549,6 +574,17 @@ static void b_Unlock(void) {
         static int n; uint32_t p1 = ARG(1), n1 = ARG(2), nz = 0;
         for (uint32_t i = 0; i < n1 && i < 65536; i++) nz += rd8(p1 + i) != 0;
         if (n++ < 40) TM_INFO("DirectSound: Unlock %08X %u bytes, %u non-zero", ARG(0), n1, nz);
+    }
+    ds_buffer *b = tm_diag_on() > 0 ? buf_of(ARG(0)) : NULL;
+    if (b && !b->primary && b->data) {
+        pthread_mutex_lock(&g_ds.mu);
+        if (b->playing) {
+            b->stream_unlocks++;
+            b->ahead += (double)ARG(2) + (double)ARG(4);
+            if (b->ahead > b->data->bytes) b->ahead = b->data->bytes;
+            if (b->ahead > 0) b->starved = 0;
+        }
+        pthread_mutex_unlock(&g_ds.mu);
     }
     RET(DS_OK, 5);
 }

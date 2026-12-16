@@ -622,16 +622,39 @@ static pthread_mutex_t g_mach_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_mach_held;
 static tm_waiter *g_mach_head, *g_mach_tail;
 
-/* Diagnostics (TM_FRAME_LOG, see sc_Present in the bridge): per thread, the time it spent
- * waiting for the machine (kind 0) and inside host file reads (kind 1). */
-static __thread uint64_t t_diag_ns[4];
+/* Stall diagnostics (TM_FRAME_LOG, summarised in gfx/d3d9/d3d9_glue.cpp): global cumulative
+ * counters updated with relaxed atomics from any thread. Off (one load and a branch) unless
+ * TM_FRAME_LOG is set. */
 static int g_diag = -1;
+static tm_diag_counter g_diag_ctr[TM_DIAG_N];
 int tm_diag_on(void) {
-    if (g_diag < 0) { const char *e = getenv("TM_FRAME_LOG"); g_diag = e && *e && atoi(e) > 0 ? atoi(e) : 0; }
-    return g_diag;
+    int d = __atomic_load_n(&g_diag, __ATOMIC_RELAXED);
+    if (d < 0) {
+        const char *e = getenv("TM_FRAME_LOG");
+        d = e && *e && atoi(e) > 0 ? atoi(e) : 0;
+        __atomic_store_n(&g_diag, d, __ATOMIC_RELAXED);
+    }
+    return d;
 }
-void tm_diag_add(int kind, uint64_t ns) { t_diag_ns[kind & 3] += ns; }
-uint64_t tm_diag_take(int kind) { uint64_t v = t_diag_ns[kind & 3]; t_diag_ns[kind & 3] = 0; return v; }
+void tm_diag_add(int kind, uint64_t ns, uint64_t bytes) {
+    if (kind < 0 || kind >= TM_DIAG_N || tm_diag_on() <= 0) return;
+    tm_diag_counter *c = &g_diag_ctr[kind];
+    __atomic_fetch_add(&c->count, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->ns, ns, __ATOMIC_RELAXED);
+    if (bytes) __atomic_fetch_add(&c->bytes, bytes, __ATOMIC_RELAXED);
+    uint64_t m = __atomic_load_n(&c->max_ns, __ATOMIC_RELAXED);
+    while (ns > m && !__atomic_compare_exchange_n(&c->max_ns, &m, ns, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
+}
+void tm_diag_get(int kind, tm_diag_counter *out, int reset_max) {
+    memset(out, 0, sizeof *out);
+    if (kind < 0 || kind >= TM_DIAG_N) return;
+    tm_diag_counter *c = &g_diag_ctr[kind];
+    out->count = __atomic_load_n(&c->count, __ATOMIC_RELAXED);
+    out->ns = __atomic_load_n(&c->ns, __ATOMIC_RELAXED);
+    out->bytes = __atomic_load_n(&c->bytes, __ATOMIC_RELAXED);
+    out->max_ns = reset_max ? __atomic_exchange_n(&c->max_ns, 0, __ATOMIC_RELAXED)
+                            : __atomic_load_n(&c->max_ns, __ATOMIC_RELAXED);
+}
 
 extern int tm_thread_priority(void);
 static void machine_lock_prio(int prio) {
@@ -659,9 +682,9 @@ static void machine_lock_prio(int prio) {
             p->next = w;
             if (!w->next) g_mach_tail = w;
         }
-        uint64_t t0 = g_diag > 0 ? tm_now_ns() : 0;
+        uint64_t t0 = tm_diag_on() > 0 ? tm_now_ns() : 0;
         while (!w->granted) pthread_cond_wait(&w->cv, &g_mach_mu);
-        if (t0) t_diag_ns[0] += tm_now_ns() - t0;
+        if (t0) tm_diag_add(prio < 0 ? TM_DIAG_LOCK_YIELD : TM_DIAG_LOCK_WAIT, tm_now_ns() - t0, 0);
     }
     pthread_mutex_unlock(&g_mach_mu);
     t_holds = 1;

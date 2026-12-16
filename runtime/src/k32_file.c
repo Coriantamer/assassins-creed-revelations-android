@@ -279,6 +279,15 @@ int acb_uplay_pipe_read(uint32_t h, uint32_t buf, uint32_t n, uint32_t got, uint
 int acb_uplay_pipe_write(uint32_t h, uint32_t buf, uint32_t n, uint32_t put, uint32_t ov);
 int acb_uplay_pipe_overlapped(uint32_t h, uint32_t ov, uint32_t out_n);
 
+/* File reads, timed for the stall diagnostics (TM_FRAME_LOG) when they are on. off < 0 reads
+ * at the file pointer. */
+static ssize_t diag_read(int kind, int fd, void *buf, size_t n, off_t off) {
+    uint64_t t0 = tm_diag_on() > 0 ? tm_now_ns() : 0;
+    ssize_t r = off < 0 ? read(fd, buf, n) : pread(fd, buf, n, off);
+    if (t0) { int e = errno; tm_diag_add(kind, tm_now_ns() - t0, r > 0 ? (uint64_t)r : 0); errno = e; }
+    return r;
+}
+
 static void shim_ReadFile(void) {
     uint32_t h = ARG(0), buf = ARG(1), n = ARG(2), got = ARG(3), ov = ARG(4);
     if (acb_uplay_is_pipe(h)) RET((uint32_t)acb_uplay_pipe_read(h, buf, n, got, ov), 5);
@@ -286,7 +295,7 @@ static void shim_ReadFile(void) {
     if (!f || f->fd < 0) { if (got) wr32(got, 0); tm_set_last_error(6); RET(0, 5); }
     if (ov) {
         off_t off = (off_t)(((uint64_t)rd32(ov + 12) << 32) | rd32(ov + 8));
-        ssize_t r = pread(f->fd, G2H(buf), n, off);
+        ssize_t r = diag_read(TM_DIAG_READ_ASYNC, f->fd, G2H(buf), n, off);
         if (r < 0) { if (got) wr32(got, 0); ov_complete(ov, 0xC0000185u, 0); tm_set_last_error(win_err(errno)); RET(0, 5); }
         if (!f->overlapped) lseek(f->fd, off + r, SEEK_SET);
         if (got) wr32(got, (uint32_t)r);
@@ -294,9 +303,7 @@ static void shim_ReadFile(void) {
         ov_complete(ov, 0, (uint32_t)r);
         RET(1, 5);
     }
-    uint64_t t0 = tm_diag_on() ? tm_now_ns() : 0;
-    ssize_t r = read(f->fd, G2H(buf), n);
-    if (t0) tm_diag_add(1, tm_now_ns() - t0);
+    ssize_t r = diag_read(TM_DIAG_READ_SYNC, f->fd, G2H(buf), n, -1);
     if (r < 0) { if (got) wr32(got, 0); tm_set_last_error(win_err(errno)); RET(0, 5); }
     if (got) wr32(got, (uint32_t)r);
     RET(1, 5);
@@ -353,7 +360,7 @@ static void shim_ReadFileEx(void) {
     tm_file *f = getf(h);
     if (!f || f->fd < 0 || !ov) { tm_set_last_error(6); RET(0, 5); }
     off_t off = (off_t)(((uint64_t)rd32(ov + 12) << 32) | rd32(ov + 8));
-    ssize_t r = pread(f->fd, G2H(buf), n, off);
+    ssize_t r = diag_read(TM_DIAG_READ_ASYNC, f->fd, G2H(buf), n, off);
     if (r < 0) {
         uint32_t we = win_err(errno);
         ov_complete(ov, 0xC0000185u, 0);
@@ -649,7 +656,7 @@ static void shim_MapViewOfFile(void) {
     uint32_t va = tm_vm_alloc(0, len, 0x3000, 4);
     if (!va) RET(0, 5);
     tm_file *f = m->file != 0xFFFFFFFFu ? getf(m->file) : NULL;
-    if (f) { ssize_t r = pread(f->fd, G2H(va), len, (off_t)off); (void)r; }
+    if (f) { ssize_t r = diag_read(TM_DIAG_READ_SYNC, f->fd, G2H(va), len, (off_t)off); (void)r; }
     TM_INFO("MapViewOfFile %u bytes at %08X (copy, writes are not flushed back)", len, va);
     RET(va, 5);
 }
