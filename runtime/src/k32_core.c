@@ -522,6 +522,17 @@ static int is_signaled(tm_object *o) {
 #define WAIT_TIMEOUT 0x102u
 #define WAIT_FAILED 0xFFFFFFFFu
 
+/* A wait with a zero timeout that finds nothing signaled is a poll. Guest code that polls in a
+ * loop until another guest thread signals would otherwise keep the machine for itself: the wait
+ * returns at once and the JIT only yields on backward branches inside one function. Give waiting
+ * threads a turn, as Sleep(0) does. TM_POLL_YIELD=0 turns this off. */
+static int poll_yield_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("TM_POLL_YIELD"); on = !(e && *e == '0'); }
+    return on;
+}
+static __thread uint64_t t_failed_polls;
+
 uint32_t tm_wait_multiple(uint32_t n, const uint32_t *hs, int all, uint32_t ms) {
     tm_object *objs[64];
     if (n == 0 || n > 64) return WAIT_FAILED;
@@ -562,6 +573,15 @@ uint32_t tm_wait_multiple(uint32_t n, const uint32_t *hs, int all, uint32_t ms) 
     }
     tm_sync_unlock();
     if (released) tm_machine_lock();
+    if (ms == 0 && result == WAIT_TIMEOUT) {
+        if ((++t_failed_polls & 0xFFFFFu) == 0)
+            TM_WARN("thread %u: %llu zero-timeout waits in a row on %08X failed, from %08X%s",
+                    tm_thread_id(), (unsigned long long)t_failed_polls, hs[0], g_cur_func,
+                    poll_yield_on() ? "" : " (TM_POLL_YIELD=0)");
+        if (poll_yield_on()) tm_machine_yield();
+    } else {
+        t_failed_polls = 0;
+    }
     return result;
 }
 
