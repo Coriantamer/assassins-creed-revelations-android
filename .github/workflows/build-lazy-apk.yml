@@ -35,6 +35,9 @@ jobs:
       - name: Run clean-tree audit (zero copyrighted game bytes)
         run: python3 tools/audit_clean_tree.py
 
+      - name: Run runtime host tests
+        run: sh tools/run_runtime_tests.sh
+
       - name: Free runner disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
