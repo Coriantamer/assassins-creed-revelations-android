@@ -14,7 +14,8 @@ No Wine, no Box64, no emulator.
   (`ref/` is gitignored).
 - Never commit or publish game files, unpacked EXEs, generated C (`gen/`), `work/`, `out/`, `.so`
   or APKs. The repo holds only own code, tools, patches, and address-only metadata.
-- Run `python3 tools/audit_clean_tree.py` before committing.
+- Run `python3 tools/audit_clean_tree.py` before committing, and `sh tools/run_runtime_tests.sh`
+  (Linux host tests for `runtime/`) after changing `runtime/`.
 
 ## Layout
 - `jit/` clean-room Rust `iced-x86` + Cranelift ARM64/x86-64 Lazy JIT (`acjit-v5`, persistent

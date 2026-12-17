@@ -58,7 +58,6 @@ enum {
     TM_DIAG_READ_SYNC,      /* ReadFile without OVERLAPPED, MapViewOfFile copies */
     TM_DIAG_READ_ASYNC,     /* ReadFile with OVERLAPPED, ReadFileEx */
     TM_DIAG_JIT,            /* Lazy JIT: decode + compile + emit of one function (jit/src/lib.rs) */
-    TM_DIAG_AUDIO_STARVE,   /* a DirectSound stream's play cursor caught up with unwritten data */
     TM_DIAG_N
 };
 typedef struct { uint64_t count, ns, max_ns, bytes; } tm_diag_counter;
@@ -66,6 +65,9 @@ int      tm_diag_on(void);                         /* TM_FRAME_LOG threshold in 
 void     tm_diag_add(int kind, uint64_t ns, uint64_t bytes);   /* no-op when off; any thread */
 void     tm_diag_get(int kind, tm_diag_counter *out, int reset_max);   /* cumulative; max since last reset */
 int64_t  tm_audio_xruns(void);                     /* ac_dsound.c: AAudio output underruns so far, -1 if unknown */
+/* ac_dsound.c: frames of the game's audio streams (looping buffers it rewrites while they play)
+ * that the mixer played so far, and of those played stale: not rewritten since the previous lap */
+void     tm_audio_stale(uint64_t *played, uint64_t *stale);
 void     tm_input_mouse(float nx, float ny, int buttons, int wheel);   /* input.c: 0..1 over the surface */
 void     tm_input_mouse_state(uint8_t *out, uint32_t cb);
 void     tm_input_mouse_rel(int dx, int dy);           /* relative motion from a pad's right stick */

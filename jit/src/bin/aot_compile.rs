@@ -39,6 +39,10 @@ pub extern "C" fn ac_jit_fatal_unimpl(pc: u32, _msg: *const core::ffi::c_char) -
 #[no_mangle]
 pub extern "C" fn tm_machine_yield() {}
 #[no_mangle]
+pub extern "C" fn tm_diag_on() -> i32 {
+    0
+}
+#[no_mangle]
 pub extern "C" fn tm_diag_add(_kind: i32, _ns: u64, _bytes: u64) {}
 
 fn rd16(b: &[u8], off: usize) -> u16 {
