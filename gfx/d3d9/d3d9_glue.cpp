@@ -73,10 +73,15 @@ static Snap take(bool reset_max) {
     tm_audio_stale(&s.stream_played, &s.stream_stale);
     return s;
 }
-/* Share of the game's audio stream frames played stale between two snapshots, in percent. */
-static double stale_pct(const Snap& a, const Snap& b) {
+/* Share of the game's audio stream frames played stale between two snapshots, in percent:
+ * "n/a" when no stream frames were played (no looping buffer counted as a stream yet). */
+struct Pct { char s[16]; };
+static Pct stale_pct(const Snap& a, const Snap& b) {
+    Pct p{};
     const uint64_t played = a.stream_played - b.stream_played;
-    return played ? 100.0 * static_cast<double>(a.stream_stale - b.stream_stale) / static_cast<double>(played) : 0.0;
+    if (played) snprintf(p.s, sizeof p.s, "%.1f%%", 100.0 * static_cast<double>(a.stream_stale - b.stream_stale) / static_cast<double>(played));
+    else snprintf(p.s, sizeof p.s, "n/a");
+    return p;
 }
 static std::vector<uint32_t> intervals_us;      /* frame intervals of the window */
 static uint64_t win_start, sleep_win, last_sleep;
@@ -106,10 +111,10 @@ static void frame(uint64_t end, uint64_t interval_ns) {
             const tm_diag_counter* a = now.c; const tm_diag_counter* b = frame_snap.c;
             auto d = [&](int k) { return ms(a[k].ns - b[k].ns); };
             auto n = [&](int k) { return static_cast<unsigned long long>(a[k].count - b[k].count); };
-            TM_INFO("long frame: %.1f ms (limiter %.1f) | lock wait %.1f ms (%llu), yield %.1f ms | reads sync %llu %.1f ms, async %llu %.1f ms | jit %llu %.1f ms | audio stale %.0f%%",
+            TM_INFO("long frame: %.1f ms (limiter %.1f) | lock wait %.1f ms (%llu), yield %.1f ms | reads sync %llu %.1f ms, async %llu %.1f ms | jit %llu %.1f ms | audio stale %s",
                     ms(interval_ns), ms(slept), d(TM_DIAG_LOCK_WAIT), n(TM_DIAG_LOCK_WAIT), d(TM_DIAG_LOCK_YIELD),
                     n(TM_DIAG_READ_SYNC), d(TM_DIAG_READ_SYNC), n(TM_DIAG_READ_ASYNC), d(TM_DIAG_READ_ASYNC),
-                    n(TM_DIAG_JIT), d(TM_DIAG_JIT), stale_pct(now, frame_snap));
+                    n(TM_DIAG_JIT), d(TM_DIAG_JIT), stale_pct(now, frame_snap).s);
         }
     }
     frame_snap = now;
@@ -134,8 +139,8 @@ static void frame(uint64_t end, uint64_t interval_ns) {
             tot(TM_DIAG_LOCK_WAIT) / secs, cnt(TM_DIAG_LOCK_WAIT), mx(TM_DIAG_LOCK_WAIT), tot(TM_DIAG_LOCK_YIELD) / secs,
             cnt(TM_DIAG_READ_SYNC), mb(TM_DIAG_READ_SYNC), tot(TM_DIAG_READ_SYNC), mx(TM_DIAG_READ_SYNC),
             cnt(TM_DIAG_READ_ASYNC), mb(TM_DIAG_READ_ASYNC), tot(TM_DIAG_READ_ASYNC), mx(TM_DIAG_READ_ASYNC));
-    TM_INFO("stalls: jit %llu functions %.0f ms (max %.1f) | audio stream played stale %.1f%%, output xruns %s",
-            cnt(TM_DIAG_JIT), tot(TM_DIAG_JIT), mx(TM_DIAG_JIT), stale_pct(s, win_snap), xr);
+    TM_INFO("stalls: jit %llu functions %.0f ms (max %.1f) | audio stream played stale %s, output xruns %s",
+            cnt(TM_DIAG_JIT), tot(TM_DIAG_JIT), mx(TM_DIAG_JIT), stale_pct(s, win_snap).s, xr);
     intervals_us.clear(); sleep_win = 0; long_frames = long_logged = 0;
     win_start = end; win_snap = s; frame_snap = s;
 }
