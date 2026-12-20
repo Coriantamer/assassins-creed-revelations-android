@@ -173,6 +173,7 @@ uint32_t tm_call_guest_this(uint32_t va, uint32_t self, int nargs, ...);
 /* ---------------------------------------------------------------- machine lock */
 void tm_machine_lock(void);
 void tm_machine_unlock(void);
+int  tm_machine_yield_for_poll(void);
 int  tm_machine_yield(void);   /* hand off only if another guest thread is waiting (no sched_yield) */
 /* Release the machine around a blocking host operation. */
 #define TM_BLOCKING_BEGIN() tm_machine_unlock()

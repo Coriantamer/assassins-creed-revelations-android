@@ -578,7 +578,7 @@ uint32_t tm_wait_multiple(uint32_t n, const uint32_t *hs, int all, uint32_t ms) 
             TM_WARN("thread %u: %llu zero-timeout waits in a row on %08X failed, from %08X%s",
                     tm_thread_id(), (unsigned long long)t_failed_polls, hs[0], g_cur_func,
                     poll_yield_on() ? "" : " (TM_POLL_YIELD=0)");
-        if (poll_yield_on()) tm_machine_yield();
+        if (poll_yield_on()) tm_machine_yield_for_poll();
     } else {
         t_failed_polls = 0;
     }

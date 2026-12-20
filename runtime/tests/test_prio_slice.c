@@ -1,7 +1,7 @@
 /*
  * test_prio_slice.c - host test for the machine-lock slice of elevated-priority threads
  * (tm_machine_yield in core.c, TM_PRIO_SLICE_US).
- * Sources: runtime/src/core.c runtime/tests/host_stubs.c
+ * Sources: runtime/src/core.c runtime/src/k32_core.c runtime/tests/host_stubs.c
  *
  *   1. normal_yields_at_once: a normal-priority thread's yield hands the machine to a queued
  *      thread straight away.
@@ -69,6 +69,19 @@ static void elevated_keeps_slice(void) {         /* TM_PRIO_SLICE_US=200000 */
     CHECK(r2 == 1 && ran2, "after the slice: yield returned %d, other thread ran %d", r2, ran2);
 }
 
+uint32_t tm_wait_multiple(uint32_t n, const uint32_t *hs, int all, uint32_t ms);
+static void failed_poll_hands_off(void) {
+    tm_object *o = calloc(1, sizeof *o);
+    o->kind = TMO_EVENT;
+    uint32_t event = tm_handle_new(o);
+    pthread_t t = lock_with_waiter(1);
+    CHECK(!tm_machine_yield() && !atomic_load(&g_ran), "expected an active slice");
+    uint32_t result = tm_wait_multiple(1, &event, 0, 0);
+    CHECK(result == 0x102u && atomic_load(&g_ran), "failed poll kept the producer waiting");
+    tm_machine_unlock();
+    pthread_join(t, NULL);
+}
+
 static void slice_off(void) {                    /* TM_PRIO_SLICE_US=0 */
     pthread_t t = lock_with_waiter(1);
     int r = tm_machine_yield();
@@ -89,11 +102,13 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1) {
         if (!strcmp(argv[1], "--slice")) elevated_keeps_slice();
+        else if (!strcmp(argv[1], "--poll")) failed_poll_hands_off();
         else if (!strcmp(argv[1], "--off")) slice_off();
         _exit(g_fails ? 1 : 0);
     }
     normal_yields_at_once();
     run_child("/proc/self/exe", "--slice", "TM_PRIO_SLICE_US=200000", "elevated_keeps_slice");
+    run_child("/proc/self/exe", "--poll", "TM_PRIO_SLICE_US=200000", "failed_poll_hands_off");
     run_child("/proc/self/exe", "--off", "TM_PRIO_SLICE_US=0", "slice_off");
     if (g_fails) { fprintf(stderr, "%d check(s) failed\n", g_fails); return 1; }
     printf("all passed\n");

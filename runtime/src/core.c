@@ -701,7 +701,7 @@ void tm_machine_unlock(void) {
     pthread_mutex_unlock(&g_mach_mu);
 }
 
-int tm_machine_yield(void) {
+static int machine_yield(int allow_slice) {
     /* Only hand over when another guest thread is actually queued for the machine lock.
      * Enqueue with prio -1 so we always let already-waiting threads run before us. */
     if (!t_holds || !g_mach_head) return 0;
@@ -709,11 +709,17 @@ int tm_machine_yield(void) {
      * yields (JIT back-edges, Sleep(0), SwitchToThread) would otherwise queue it behind every
      * worker, each holding ~10 ms, so its 85 ms stream buffer runs dry and replays. After the
      * slice it yields as before, so a spin-wait on another thread still makes progress. */
-    if (t_slice_start && tm_now_ns() - t_slice_start < prio_slice_ns()) return 0;
+    if (allow_slice && t_slice_start && tm_now_ns() - t_slice_start < prio_slice_ns()) return 0;
     tm_machine_unlock();
     machine_lock_prio(-1);
     return 1;
 }
+
+int tm_machine_yield(void) { return machine_yield(1); }
+
+/* A failed zero-timeout wait may need another thread to signal the event.
+ * Let the queued producer run even during an elevated audio slice. */
+int tm_machine_yield_for_poll(void) { return machine_yield(0); }
 
 static void tm_yield_hook(void) {
     tm_machine_yield();
