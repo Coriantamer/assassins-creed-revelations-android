@@ -667,13 +667,17 @@ static void cs_enter(uint32_t cs) {
     wr32(cs + 4, 0);
 }
 static void shim_EnterCriticalSection(void) { cs_enter(ARG(0)); RET(0, 1); }
-static void shim_TryEnterCriticalSection(void) {
-    uint32_t cs = ARG(0), me = tm_thread_id(), owner = rd32(cs + 12);
-    if (owner == me) { wr32(cs + 8, rd32(cs + 8) + 1); RET(1, 1); }
-    if (owner || cs_reserved(cs)) RET(0, 1);
+int tm_cs_try_enter(uint32_t cs) {
+    uint32_t me = tm_thread_id(), owner = rd32(cs + 12);
+    if (owner == me) { wr32(cs + 8, rd32(cs + 8) + 1); return 1; }
+    if (owner || cs_reserved(cs)) return 0;
     wr32(cs + 20, rd32(cs + 20) & ~CS_HANDOFF);
     wr32(cs + 12, me); wr32(cs + 8, 1); wr32(cs + 4, 0);
-    RET(1, 1);
+    return 1;
+}
+static void shim_TryEnterCriticalSection(void) {
+    int entered = tm_cs_try_enter(ARG(0));
+    RET(entered, 1);
 }
 static void cs_leave(uint32_t cs) {
     if (rd32(cs + 12) != tm_thread_id()) {
