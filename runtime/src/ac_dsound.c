@@ -434,18 +434,33 @@ static void ds_GetCaps(void) {
     wr32(p + 8, 100); wr32(p + 12, 200000); wr32(p + 16, 1);
     RET(DS_OK, 2);
 }
+static ds_buffer *duplicate_buffer(ds_buffer *o) {
+    ds_buffer *b = calloc(1, sizeof *b);
+    if (!b) return NULL;
+    pthread_mutex_lock(&g_ds.mu);
+    for (int i = 0; i < MAX_VOICES; i++) {
+        if (g_ds.voices[i]) continue;
+        *b = *o;
+        b->refs = 0; b->playing = 0; b->pos = 0; b->last_byte = 0; b->n_notify = 0;
+        // Only sample data is shared. The duplicate starts its own history
+        // on its second streaming Unlock, just like a newly created buffer.
+        b->stream_unlocks = 0;
+        b->stale = (ds_stale){0};
+        b->data->refs++;
+        g_ds.voices[i] = b;
+        pthread_mutex_unlock(&g_ds.mu);
+        return b;
+    }
+    pthread_mutex_unlock(&g_ds.mu);
+    free(b);
+    return NULL;
+}
 static void ds_DuplicateSoundBuffer(void) {
     ds_buffer *o = buf_of(ARG(1));
     uint32_t out = ARG(2);
     if (!o || !out || o->primary) RET(DSERR_INVALIDPARAM, 3);
-    ds_buffer *b = calloc(1, sizeof *b);
-    *b = *o; b->refs = 0; b->playing = 0; b->pos = 0; b->n_notify = 0; b->data->refs++;
-    pthread_mutex_lock(&g_ds.mu);
-    int slot = -1;
-    for (int i = 0; i < MAX_VOICES; i++) if (!g_ds.voices[i]) { slot = i; break; }
-    if (slot >= 0) g_ds.voices[slot] = b;
-    pthread_mutex_unlock(&g_ds.mu);
-    if (slot < 0) { b->data->refs--; free(b); RET(DSERR_OUTOFMEMORY, 3); }
+    ds_buffer *b = duplicate_buffer(o);
+    if (!b) RET(DSERR_OUTOFMEMORY, 3);
     wr32(out, new_iface(&c_buf, b));
     RET(DS_OK, 3);
 }
